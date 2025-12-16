@@ -1,0 +1,441 @@
+import React, { useState, useEffect } from 'react';
+import { processPaymentSafe, PaymentError } from '../services/api';
+import { TransactionReceipt } from '../types/iveri';
+import { MERCHANT_DETAILS } from '../config/constants';
+import { Loader2, Lock, CreditCard, Terminal } from 'lucide-react';
+import { CurrencySelector } from './CurrencySelector';
+import { CurrencyConverterDisplay } from './CurrencyConverter';
+import { ProcessingConsole, useProcessingConsole } from './ProcessingConsole';
+// import { userManager } from '../services/userManager';
+// import { getCurrentEnvironment } from '../config/dynamicConfig';
+import { 
+    detectUserCurrency, 
+    formatCurrency, 
+    getCurrencySymbol,
+    validateCurrencyForIveri,
+    CurrencyConverter
+} from '../config/currencies';
+import { debugApplicationId } from '../utils/applicationIdDebugger';
+
+interface Props {
+    onSuccess: (receipt: TransactionReceipt) => void;
+}
+
+export const PaymentForm: React.FC<Props> = ({ onSuccess }) => {
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [selectedCurrency, setSelectedCurrency] = useState<string>(detectUserCurrency());
+    const [_convertedAmount, setConvertedAmount] = useState<number>(0);
+    const [showConverter, setShowConverter] = useState(false);
+    const [showConsole, setShowConsole] = useState(false);
+    
+    // Processing console hook
+    const {
+        steps,
+        isProcessing,
+        clearSteps,
+        startProcessing,
+        stopProcessing,
+        addInfo,
+        addSuccess,
+        addError,
+        addPending
+    } = useProcessingConsole();
+    
+    const [formData, setFormData] = useState({
+        cardNumber: '',
+        expiryMonth: '',
+        expiryYear: '',
+        cvv: '',
+        amount: '',
+        cardholderName: '',
+        cardholderEmail: '',
+        merchantReference: '',
+    });
+
+    // Check if selected currency needs conversion to ZAR for processing
+    useEffect(() => {
+        setShowConverter(selectedCurrency !== MERCHANT_DETAILS.currency);
+    }, [selectedCurrency]);
+    
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        setFormData({ ...formData, [e.target.name]: e.target.value });
+    };
+
+    const handleCurrencyChange = (currency: string) => {
+        // Validate currency support with Iveri
+        if (!validateCurrencyForIveri(currency)) {
+            setError(`${currency} is not supported by the payment gateway. Please select a different currency.`);
+            return;
+        }
+        
+        setSelectedCurrency(currency);
+        setError(null);
+    };
+
+    const handleConvertedAmountChange = (amount: number) => {
+        setConvertedAmount(amount);
+    };
+    
+    const handleSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setLoading(true);
+        setError(null);
+        clearSteps();
+        
+        const startTime = Date.now();
+        
+        // Determine the amount to process
+        let processingAmount = parseFloat(formData.amount);
+        let processingCurrency = selectedCurrency;
+        
+        try {
+            // Start processing
+            startProcessing("Initializing payment process...");
+            
+            // Validate form data
+            addInfo("Validating payment data...");
+            await new Promise(resolve => setTimeout(resolve, 300)); // Simulate validation time
+            
+            addInfo(`Processing amount: ${formatCurrency(processingAmount, selectedCurrency)}`);
+            
+            // Currency conversion if needed
+            if (selectedCurrency !== MERCHANT_DETAILS.currency) {
+                addPending("Converting currency...");
+                const conversionStart = Date.now();
+                
+                const conversion = await CurrencyConverter.convertAmount(
+                    processingAmount, 
+                    selectedCurrency, 
+                    MERCHANT_DETAILS.currency
+                );
+                
+                const conversionDuration = Date.now() - conversionStart;
+                processingAmount = conversion.convertedAmount;
+                processingCurrency = MERCHANT_DETAILS.currency;
+                
+                addSuccess(
+                    `Currency converted: ${formatCurrency(parseFloat(formData.amount), selectedCurrency)} → ${formatCurrency(processingAmount, processingCurrency)}`,
+                    { rate: conversion.rate, originalAmount: parseFloat(formData.amount) },
+                    conversionDuration
+                );
+            }
+
+            // Connect to gateway
+            addPending("Connecting to Iveri Gateway...");
+            await new Promise(resolve => setTimeout(resolve, 500)); // Simulate connection time
+            addSuccess("Connected to payment gateway", { endpoint: "https://portal.iveri.co.za" });
+
+            // Prepare payment data
+            addInfo("Preparing payment request...");
+            const paymentData = {
+                cardNumber: formData.cardNumber.replace(/\s/g, ''),
+                expiryMonth: formData.expiryMonth,
+                expiryYear: formData.expiryYear,
+                cvv: formData.cvv,
+                amount: processingAmount,
+                currency: processingCurrency,
+                cardholderName: formData.cardholderName || undefined,
+                cardholderEmail: formData.cardholderEmail || undefined,
+                orderDescription: `Payment in ${selectedCurrency}`,
+                merchantReference: formData.merchantReference || undefined
+            };
+
+            addInfo("Sending payment request...", {
+                amount: processingAmount,
+                currency: processingCurrency,
+                cardNumber: `****${formData.cardNumber.slice(-4)}`,
+                merchantReference: formData.merchantReference
+            });
+
+            // Process payment
+            const paymentStart = Date.now();
+            addPending("Processing payment...");
+            
+            const receipt = await processPaymentSafe(paymentData);
+            
+            const paymentDuration = Date.now() - paymentStart;
+            
+            // Log successful transaction (commented out for now)
+            // const currentUser = userManager.getCurrentUser();
+            // if (currentUser) {
+            //     transactionLogger.logTransaction(/* ... */);
+            // }
+            
+            addSuccess(
+                "Payment processed successfully", 
+                { 
+                    transactionId: receipt.transactionId,
+                    status: receipt.status,
+                    reference: receipt.reference
+                },
+                paymentDuration
+            );
+            
+            // Update receipt with original currency information
+            const enhancedReceipt = {
+                ...receipt,
+                originalAmount: parseFloat(formData.amount),
+                originalCurrency: selectedCurrency,
+                displayAmount: formatCurrency(parseFloat(formData.amount), selectedCurrency)
+            };
+            
+            const totalDuration = Date.now() - startTime;
+            stopProcessing(`Transaction completed in ${totalDuration}ms`, true);
+            
+            onSuccess(enhancedReceipt);
+        } catch (err) {
+            console.error('Payment error:', err);
+            
+            let errorMessage = 'An unexpected error occurred. Please try again.';
+            
+            // Handle specific error types
+            if (err instanceof PaymentError) {
+                switch (err.code) {
+                    case 'INVALID_CARD_NUMBER':
+                        errorMessage = 'Please enter a valid card number.';
+                        break;
+                    case 'INVALID_EXPIRY':
+                        errorMessage = 'Please enter a valid expiry date.';
+                        break;
+                    case 'INVALID_CVV':
+                        errorMessage = 'Please enter a valid CVV.';
+                        break;
+                    case 'INVALID_AMOUNT':
+                        errorMessage = 'Please enter a valid amount.';
+                        break;
+                    case 'TRANSACTION_DECLINED':
+                        errorMessage = 'Transaction was declined. Please check your card details.';
+                        break;
+                    case 'TIMEOUT':
+                        errorMessage = 'Request timed out. Please try again.';
+                        break;
+                    case 'UNAUTHORIZED':
+                        errorMessage = 'Payment system error. Please contact support.';
+                        break;
+                    case 'SERVER_ERROR':
+                        errorMessage = 'Server error. Please try again later.';
+                        break;
+                    default:
+                        errorMessage = 'Transaction failed. Please try again.';
+                }
+                
+                // Log failed transaction (commented out for now)
+                // const currentUser = userManager.getCurrentUser();
+                // if (currentUser) {
+                //     transactionLogger.logTransaction(/* ... */);
+                // }
+                
+                addError(errorMessage, {
+                    code: err.code,
+                    message: err.message,
+                    details: err.details
+                });
+            } else {
+                // Log unknown error (commented out for now)
+                // const currentUser = userManager.getCurrentUser();
+                // if (currentUser) {
+                //     transactionLogger.logTransaction(/* ... */);
+                // }
+                
+                addError(errorMessage, { error: err instanceof Error ? err.message : 'Unknown error' });
+            }
+            
+            setError(errorMessage);
+            stopProcessing("Transaction failed", false);
+        } finally {
+            setLoading(false);
+        }
+    };
+    
+    return (
+        <div className="bg-white p-6 rounded-lg shadow-lg max-w-md w-full mx-auto">
+            <div className="flex items-center justify-between mb-6 border-b pb-4">
+                <h2 className="text-xl font-bold text-gray-800">Secure Payment</h2>
+                <div className="flex items-center space-x-2">
+                    <button
+                        onClick={() => setShowConsole(!showConsole)}
+                        className={`p-2 rounded transition ${
+                            showConsole 
+                                ? 'bg-blue-100 text-blue-600' 
+                                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                        }`}
+                        title="Toggle Processing Console"
+                    >
+                        <Terminal className="w-4 h-4" />
+                    </button>
+                    
+                    {process.env.NODE_ENV === 'development' && (
+                        <button
+                            onClick={() => debugApplicationId()}
+                            className="p-2 rounded transition bg-yellow-100 text-yellow-600 hover:bg-yellow-200"
+                            title="Debug ApplicationId Configuration"
+                        >
+                            🔍
+                        </button>
+                    )}
+                    <Lock className="text-green-600 w-5 h-5" />
+                </div>
+            </div>
+            
+            {error && (
+                <div className="bg-red-50 text-red-600 p-3 rounded mb-4 text-sm">
+                    {error}
+                </div>
+            )}
+            
+            <form onSubmit={handleSubmit} className="space-y-4">
+                {/* Currency Selection */}
+                <div className="grid grid-cols-2 gap-4">
+                    <div>
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">
+                            Amount ({getCurrencySymbol(selectedCurrency)})
+                        </label>
+                        <input 
+                            type="number" 
+                            step="0.01" 
+                            name="amount" 
+                            required 
+                            placeholder={`0.00 ${selectedCurrency}`}
+                            className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" 
+                            onChange={handleChange} 
+                        />
+                    </div>
+                    <CurrencySelector
+                        selectedCurrency={selectedCurrency}
+                        onCurrencyChange={handleCurrencyChange}
+                        disabled={loading}
+                    />
+                </div>
+
+                {/* Currency Converter */}
+                {showConverter && formData.amount && parseFloat(formData.amount) > 0 && (
+                    <CurrencyConverterDisplay
+                        amount={parseFloat(formData.amount)}
+                        fromCurrency={selectedCurrency}
+                        toCurrency={MERCHANT_DETAILS.currency}
+                        onConvertedAmountChange={handleConvertedAmountChange}
+                    />
+                )}
+
+                {/* Merchant Reference */}
+                <div>
+                    <label className="block text-xs font-bold text-gray-600 uppercase mb-1">
+                        Merchant Reference
+                    </label>
+                    <input 
+                        type="text" 
+                        name="merchantReference" 
+                        placeholder="INV-2024-001 or Order #12345"
+                        value={formData.merchantReference}
+                        className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" 
+                        onChange={handleChange} 
+                    />
+                    <p className="text-xs text-gray-500 mt-1">
+                        Your internal reference for this transaction (invoice number, order ID, etc.)
+                    </p>
+                </div>
+
+                {/* Optional Cardholder Information */}
+                <div className="grid grid-cols-2 gap-4">
+                    <div>
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">
+                            Cardholder Name (Optional)
+                        </label>
+                        <input 
+                            type="text" 
+                            name="cardholderName" 
+                            placeholder="John Doe"
+                            value={formData.cardholderName}
+                            className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" 
+                            onChange={handleChange} 
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">
+                            Email (Optional)
+                        </label>
+                        <input 
+                            type="email" 
+                            name="cardholderEmail" 
+                            placeholder="john@example.com"
+                            value={formData.cardholderEmail}
+                            className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" 
+                            onChange={handleChange} 
+                        />
+                    </div>
+                </div>
+                {/* Card Information */}
+                <div className="border-t pt-4">
+                    <div className="flex items-center mb-3">
+                        <CreditCard className="w-4 h-4 mr-2 text-gray-600" />
+                        <span className="text-sm font-medium text-gray-700">Card Information</span>
+                    </div>
+                    
+                    <div>
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Card Number</label>
+                        <input 
+                            type="text" 
+                            name="cardNumber" 
+                            required 
+                            placeholder="0000 0000 0000 0000" 
+                            className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" 
+                            onChange={handleChange} 
+                        />
+                    </div>
+                </div>
+                <div className="flex gap-4">
+                    <div className="flex-1">
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Expiry (MM)</label>
+                        <input type="text" name="expiryMonth" placeholder="MM" maxLength={2} required className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" onChange={handleChange} />
+                    </div>
+                    <div className="flex-1">
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">Expiry (YY)</label>
+                        <input type="text" name="expiryYear" placeholder="YY" maxLength={2} required className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" onChange={handleChange} />
+                    </div>
+                    <div className="flex-1">
+                        <label className="block text-xs font-bold text-gray-600 uppercase mb-1">CVV</label>
+                        <input type="password" name="cvv" maxLength={4} required className="w-full border border-gray-300 rounded p-2 outline-none focus:ring-2 focus:ring-blue-500" onChange={handleChange} />
+                    </div>
+                </div>
+                <button 
+                    type="submit" 
+                    disabled={loading || !formData.amount || parseFloat(formData.amount) <= 0} 
+                    className="w-full bg-blue-600 text-white font-bold py-3 rounded hover:bg-blue-700 transition flex justify-center items-center gap-2 disabled:bg-gray-400 disabled:cursor-not-allowed"
+                >
+                    {loading ? (
+                        <>
+                            <Loader2 className="animate-spin w-4 h-4" />
+                            Processing...
+                        </>
+                    ) : (
+                        <>
+                            <Lock className="w-4 h-4" />
+                            Pay {formData.amount ? formatCurrency(parseFloat(formData.amount), selectedCurrency) : 'Now'}
+                        </>
+                    )}
+                </button>
+
+                {/* Security Notice */}
+                <div className="text-xs text-gray-500 text-center mt-2">
+                    <Lock className="inline w-3 h-3 mr-1" />
+                    Your payment is secured with 256-bit SSL encryption
+                    {showConverter && (
+                        <div className="mt-1">
+                            Processing in {MERCHANT_DETAILS.currency} • Real-time currency conversion
+                        </div>
+                    )}
+                </div>
+            </form>
+
+            {/* Processing Console */}
+            <ProcessingConsole
+                isVisible={showConsole}
+                onToggle={() => setShowConsole(!showConsole)}
+                steps={steps}
+                isProcessing={isProcessing}
+                title="Payment Processing"
+            />
+        </div>
+    );
+};

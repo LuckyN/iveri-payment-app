@@ -1,0 +1,94 @@
+name: Deploy to Server
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        
+    - name: Install dependencies
+      run: npm ci
+      
+    - name: Run linting
+      run: npm run lint
+      
+    - name: Build application
+      run: npm run build
+      
+    - name: Create deployment archive
+      run: |
+        cd dist
+        tar -czf ../iveri-payment-app.tar.gz .
+        cd ..
+        
+    - name: Deploy to server
+      if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      uses: appleboy/ssh-action@v1.0.3
+      with:
+        host: ${{ secrets.SERVER_HOST }}
+        username: ${{ secrets.SERVER_USER }}
+        key: ${{ secrets.SERVER_SSH_KEY }}
+        port: 22
+        script: |
+          # Create backup of current deployment
+          if [ -d "/var/www/iveri-payment-app" ]; then
+            sudo cp -r /var/www/iveri-payment-app /var/www/iveri-payment-app-backup-$(date +%Y%m%d-%H%M%S)
+          fi
+          
+          # Create application directory
+          sudo mkdir -p /var/www/iveri-payment-app
+          sudo chown $USER:$USER /var/www/iveri-payment-app
+          
+          # Remove old files
+          rm -rf /var/www/iveri-payment-app/*
+          
+    - name: Copy files to server
+      if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      uses: appleboy/scp-action@v0.1.7
+      with:
+        host: ${{ secrets.SERVER_HOST }}
+        username: ${{ secrets.SERVER_USER }}
+        key: ${{ secrets.SERVER_SSH_KEY }}
+        port: 22
+        source: "iveri-payment-app.tar.gz"
+        target: "/tmp/"
+        
+    - name: Extract and configure
+      if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      uses: appleboy/ssh-action@v1.0.3
+      with:
+        host: ${{ secrets.SERVER_HOST }}
+        username: ${{ secrets.SERVER_USER }}
+        key: ${{ secrets.SERVER_SSH_KEY }}
+        port: 22
+        script: |
+          # Extract files
+          cd /var/www/iveri-payment-app
+          tar -xzf /tmp/iveri-payment-app.tar.gz
+          
+          # Set proper permissions
+          sudo chown -R www-data:www-data /var/www/iveri-payment-app
+          sudo chmod -R 755 /var/www/iveri-payment-app
+          
+          # Restart nginx
+          sudo systemctl reload nginx
+          
+          # Clean up
+          rm /tmp/iveri-payment-app.tar.gz
+          
+          echo "Deployment completed successfully!"
